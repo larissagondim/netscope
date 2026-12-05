@@ -147,6 +147,11 @@ def arp_spoof():
 
 
 def main(path="exemplos/exemplo_netscope.pcap"):
+    # Estado reiniciado a cada chamada: chamar main() de novo no mesmo processo (ex.: em testes)
+    # gera o mesmo arquivo, em vez de acumular os pacotes da chamada anterior.
+    packets.clear()
+    T[0] = 1_700_000_000.0
+    random.seed(42)
     normal_traffic(3)
     port_scan()
     normal_traffic(1)
