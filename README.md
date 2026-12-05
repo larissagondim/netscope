@@ -36,7 +36,7 @@ Projeto da disciplina de Redes de Computadores. Bacharelado em Ciência da Compu
 | TLS: versão, ClientHello/ServerHello, SNI | `protocols.tls_handshakes` / `tls_servers` |
 | Anomalias: varredura de portas/hosts, excesso de SYN, DNS incomum, NXDOMAIN, ARP spoofing, ICMP flood | `netscope/anomalies.py`, aba **Anomalias** |
 | Exportação CSV (individual ou .zip com tudo) | aba **Exportar** |
-| Captura em tempo real (opcional) | `netscope/capture.py`, fonte **Captura ao vivo**, testada em `tests/test_capture.py` |
+| Captura em tempo real (opcional), contínua com painel atualizado a cada segundo ou em lote | `netscope/capture.py`, fonte **Captura ao vivo**, testada em `tests/test_capture.py` |
 | Validação contra o Wireshark | `scripts/comparar_wireshark.py` |
 
 ## Instalação
@@ -235,11 +235,24 @@ Com `--server.headless true` o navegador não é aberto como root. Acesse `http:
 navegador normal.
 
 No Windows, instale o [Npcap](https://npcap.com) e abra o terminal como Administrador. Na barra lateral,
-escolha a interface, o número de pacotes, o tempo máximo e, se quiser, um filtro BPF (ex.: `tcp port 443`).
-Depois clique em **Iniciar captura**. A tela fica em "Capturando…" até atingir o número de pacotes ou o tempo
-máximo. Só então as abas são preenchidas: os pacotes não aparecem um a um enquanto chegam. Para capturar de
-novo, clique outra vez no botão. O botão **Salvar captura (.pcap)** guarda o resultado para abrir depois no
-Wireshark.
+escolha a interface e, se quiser, um filtro BPF (ex.: `tcp port 443`). Há dois modos:
+
+| Modo | Como funciona |
+|---|---|
+| **Contínua** (padrão) | captura até você clicar em **Parar captura**. Um painel se atualiza a cada segundo com pacotes, bytes, taxa atual, pacotes por segundo nos últimos 60 s, protocolos, **anomalias detectadas até o momento** e os últimos pacotes. Ao parar, a captura abre nas abas de análise. Para por conta própria após o tempo de *Parar automaticamente após* (padrão 300 s) ou 50 mil pacotes, porque a captura roda como administrador e não deve ficar ligada se a página for fechada |
+| **Lote** | captura N pacotes ou até o tempo máximo. A tela fica em "Capturando…" e só então as abas são preenchidas |
+
+O botão **Salvar captura (.pcap)** guarda o resultado para abrir depois no Wireshark. Se o kernel descartar
+pacotes por falta de espaço no buffer de captura (tráfego muito intenso), o painel avisa quantos. Nesse caso,
+use um filtro BPF para reduzir o volume.
+
+Para ver uma anomalia surgir durante a captura, inicie a captura contínua na interface `lo` e, em outro
+terminal, faça uma varredura de portas no próprio computador. Em cerca de um segundo aparece "Varredura de
+portas", severidade Alta:
+
+```bash
+for p in $(seq 1 200); do (echo > /dev/tcp/127.0.0.1/$p) 2>/dev/null; done
+```
 
 Para testar sem gerar tráfego externo, capture na interface `lo` (loopback) enquanto roda o experimento
 *HTTP em texto claro* da seção [Validação](#experimentos-controlados-sugeridos). Na loopback cada pacote
@@ -284,6 +297,11 @@ PCAP ──► parser.py ──► DataFrame (1 linha por pacote) ──┬─�
 6. **TLS**: cada ClientHello é ligado ao primeiro ServerHello seguinte na mesma 4-tupla, para obter a versão
    negociada.
 7. **Anomalias**: regras sobre uma **janela deslizante** de tempo, explicadas na próxima seção.
+8. **Captura contínua** (`capture.LiveSession`): uma thread só lê o socket de captura e guarda os pacotes.
+   Interpretar cada pacote ali deixaria a leitura lenta, e em rajadas o kernel descartaria pacotes com o buffer
+   cheio. A cada segundo, um *fragment* do Streamlit (`st.fragment(run_every=1)`) pede um `snapshot()`, que
+   interpreta só os pacotes novos, e redesenha apenas o painel ao vivo. O socket usa um buffer de recepção de
+   8 MB, e os descartes do kernel são lidos de `PACKET_STATISTICS` (Linux), como faz o `dumpcap`.
 
 ## Regras de anomalia
 
@@ -390,8 +408,9 @@ DNS sem seção de pergunta e pacotes que falham na leitura.
 | Nível | O que verifica | Privilégios |
 |---|---|---|
 | Módulo `capture.py` | parâmetros do `sniff`, filtro BPF em branco, erro de permissão, limite de pacotes. Uma captura reproduzida pelo `sniff` do Scapy dá a mesma análise em memória e no `.pcap` de *Salvar captura* | não |
-| Interface (Streamlit `AppTest`) | fonte *Captura ao vivo* com a captura simulada: botão, interface e filtro escolhidos, mensagens de erro, captura vazia, botão de download | não |
-| Captura real na loopback | tráfego UDP e uma conexão TCP com HTTP, gerados pelo próprio teste e capturados na `lo`: handshake completo, encerramento por FIN, HTTP reconhecido, nenhuma anomalia | **sim** |
+| Captura contínua (`LiveSession`) com fonte simulada | pacotes disponíveis enquanto chegam, *Parar* em menos de 1 s, limite de pacotes e de tempo, erro durante a captura, erro de permissão ao iniciar, resultado igual ao da leitura do arquivo | não |
+| Interface (Streamlit `AppTest`) | fonte *Captura ao vivo* com a captura simulada, nos dois modos: botões Iniciar/Parar, interface e filtro escolhidos, painel acompanhando a captura, análise completa ao parar, mensagens de erro, captura vazia, botão de download | não |
+| Captura real na loopback | tráfego UDP e uma conexão TCP com HTTP, gerados pelo próprio teste e capturados na `lo`: handshake completo, encerramento por FIN, HTTP reconhecido, nenhuma anomalia. Na captura contínua, uma varredura de 200 portas é detectada **com a captura ainda em andamento**, sem pacotes duplicados | **sim** |
 
 Sem privilégios, os testes de captura real aparecem como *skipped* no `python -m pytest`. Para rodá-los:
 
@@ -514,6 +533,8 @@ netscope/
   portas UDP por heurística (ex.: `dig @servidor -p 5300`). Nesses casos o NetScope mostra UDP.
 - Apenas HTTP/1.x em texto claro. HTTP/2 e HTTPS aparecem como TLS. HTTP/3 (QUIC, UDP 443) aparece como UDP.
 - O conteúdo cifrado do TLS não é decifrado. Só metadados do handshake são exibidos.
+- Na captura contínua, o painel ao vivo procura anomalias nos 20 mil pacotes mais recentes; a análise completa
+  é feita ao parar. Em redes muito movimentadas, use um filtro BPF.
 - A leitura processa alguns milhares de pacotes por segundo. Capturas com centenas de milhares de pacotes
   levam minutos e consomem bastante memória. Use o *Limite de pacotes*.
 
