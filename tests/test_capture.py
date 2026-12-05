@@ -110,11 +110,12 @@ def test_interfaces_helpers():
 # --------------------------------------------------------------------------- #
 # Interface Streamlit com a captura simulada
 # --------------------------------------------------------------------------- #
-def _app_in_live_mode():
+def _app_in_live_mode(mode="Lote"):
     from streamlit.testing.v1 import AppTest
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60)
     at.run()
     at.sidebar.radio(key="capture_source").set_value("Captura ao vivo").run()
+    at.sidebar.radio(key="live_mode").set_value(mode).run()
     assert not at.exception
     return at
 
@@ -268,3 +269,170 @@ def test_real_capture_tcp_handshake_on_loopback():
     assert list(http["http_type"]) == ["request", "response"]
     assert http.iloc[0]["http_uri"] == "/netscope" and http.iloc[1]["http_status"] == "200"
     assert anomalies.detect_all(df).empty
+
+
+# --------------------------------------------------------------------------- #
+# Captura contínua (LiveSession)
+# --------------------------------------------------------------------------- #
+class FakeSource:
+    """Fonte que imita um socket de captura: entrega ``pkts`` aos poucos e depois fica ociosa (sem EOF),
+    como uma interface sem tráfego. ``fail`` faz o ``recv`` levantar a exceção ao terminar os pacotes."""
+
+    def __init__(self, pkts=(), per_call_delay=0.0, fail=None):
+        self.pkts, self.i, self.delay, self.fail, self.closed = list(pkts), 0, per_call_delay, fail, False
+
+    def select(self, socks, timeout):
+        if self.i >= len(self.pkts):
+            if self.fail:
+                return socks
+            time.sleep(timeout)  # nada chegou
+            return []
+        time.sleep(self.delay)
+        return socks
+
+    def recv(self):
+        if self.i >= len(self.pkts):
+            raise self.fail
+        p = self.pkts[self.i].copy()
+        p.time = time.time()
+        self.i += 1
+        return p
+
+    def close(self):
+        self.closed = True
+
+
+def _wait(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    return cond()
+
+
+def test_session_reads_source_until_end(example_pcap):
+    from scapy.all import PcapReader
+    s = capture.LiveSession(source=PcapReader(str(example_pcap))).start()
+    assert _wait(lambda: not s.running)
+    assert s.stop_reason == "fim da fonte" and s.error is None
+    snap, ref = s.snapshot(), load_pcap(str(example_pcap))
+    cols = ["no", "protocol", "src_ip", "dst_ip", "src_port", "dst_port", "length", "info"]
+    assert snap.df[cols].equals(ref.df[cols]) and snap.raw == ref.raw
+    assert len(load_pcap(s.to_pcap_bytes()).df) == 1225
+
+
+def test_session_packet_limit(example_pcap):
+    from scapy.all import PcapReader
+    s = capture.LiveSession(source=PcapReader(str(example_pcap)), max_packets=100).start()
+    assert _wait(lambda: not s.running)
+    assert len(s) == 100 and s.stop_reason == "limite de pacotes atingido"
+
+
+def test_session_is_incremental_and_stops_quickly(example_pcap):
+    src = FakeSource(list(rdpcap(str(example_pcap)))[:40], per_call_delay=0.01)
+    s = capture.LiveSession(source=src).start()
+    assert _wait(lambda: 0 < len(s) < 40, 2)  # parte dos pacotes já disponível antes do fim
+    first = len(s.snapshot().df)
+    assert _wait(lambda: len(s) == 40)
+    assert len(s.snapshot().df) == 40 > first
+    assert s.snapshot() is s.snapshot()  # sem pacotes novos, o snapshot é reaproveitado
+    t0 = time.monotonic()
+    s.stop()
+    assert time.monotonic() - t0 < 1.0 and not s.running
+    assert s.stop_reason == "parada pelo usuário" and src.closed
+
+
+def test_session_time_limit():
+    s = capture.LiveSession(source=FakeSource(), max_seconds=0.3).start()
+    assert _wait(lambda: not s.running, 3)
+    assert s.stop_reason == "tempo máximo atingido" and len(s) == 0 and s.snapshot().df.empty
+
+
+def test_session_error_in_capture(example_pcap):
+    src = FakeSource(list(rdpcap(str(example_pcap)))[:5], fail=OSError("Network is down"))
+    s = capture.LiveSession(source=src).start()
+    assert _wait(lambda: not s.running)
+    assert isinstance(s.error, OSError) and s.stop_reason == "erro na captura" and len(s) == 5
+
+
+def test_session_permission_error_on_start(monkeypatch):
+    def denied(self):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(capture.LiveSession, "_open", denied)
+    s = capture.LiveSession("eth0")
+    with pytest.raises(PermissionError):
+        s.start()
+    assert not s.running
+
+
+@pytest.fixture
+def fake_sessions(example_pcap, monkeypatch):
+    """Faz a interface criar LiveSessions com uma fonte simulada; devolve a lista de sessões criadas."""
+    pkts, created, real = list(rdpcap(str(example_pcap))), [], capture.LiveSession
+
+    def factory(iface, bpf, max_seconds):
+        created.append(real(iface, bpf, max_seconds=max_seconds, source=FakeSource(pkts, per_call_delay=0.002)))
+        created[-1].args = (iface, bpf, max_seconds)
+        return created[-1]
+
+    monkeypatch.setattr(capture, "LiveSession", factory)
+    yield created
+    for s in created:
+        s.stop()
+
+
+def test_app_continuous_capture_flow(fake_sessions):
+    at = _app_in_live_mode("Contínua")
+    at.sidebar.selectbox[0].set_value(None)
+    at.sidebar.text_input[0].set_value("tcp or udp")
+    _start(at)
+    sess = fake_sessions[0]
+    assert sess.args == (None, "tcp or udp", 300)
+    assert [b.label for b in at.sidebar.button] == ["Parar captura"]
+    assert not at.tabs  # só o painel ao vivo enquanto captura
+
+    assert _wait(lambda: len(sess) > 50)
+    at.run()
+    n1 = int(at.metric[0].value.replace(",", ""))
+    assert n1 > 0 and not at.exception
+    assert _wait(lambda: len(sess) > n1 + 50)
+    at.run()
+    assert int(at.metric[0].value.replace(",", "")) > n1  # o painel acompanha a captura
+
+    next(b for b in at.sidebar.button if "Parar" in b.label).click().run()
+    assert not at.exception and not sess.running
+    assert at.tabs  # análise completa nas abas
+    assert {m.label: m.value for m in at.metric}["Pacotes"] == f"{len(sess):,}"
+    assert any("parada pelo usuário" in c.value for c in at.sidebar.caption)
+    assert len(_downloads(at)) == 1
+
+
+def test_app_continuous_capture_permission_denied(monkeypatch):
+    def denied(*a, **kw):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(capture, "LiveSession", denied)
+    at = _app_in_live_mode("Contínua")
+    _start(at)
+    assert any("Permissão negada" in e.value for e in at.sidebar.error)
+    assert [b.label for b in at.sidebar.button] == ["Iniciar captura"]
+
+
+@pytest.mark.live
+def test_real_continuous_capture_detects_scan_while_running():
+    # Varredura "connect" de 200 portas na loopback: o alerta deve aparecer antes de a captura parar
+    try:
+        s = capture.LiveSession(conf.loopback_name, "tcp").start()
+    except PermissionError:
+        pytest.skip("captura ao vivo precisa de root/Administrador")
+    try:
+        for port in range(1, 201):
+            with socket.socket() as c:
+                c.settimeout(0.5)
+                c.connect_ex(("127.0.0.1", port))
+        assert _wait(lambda: len(s) >= 400), (len(s), s.dropped)
+        assert s.running
+        an = anomalies.detect_all(s.snapshot().df)
+        assert "Varredura de portas" in set(an["tipo"])
+    finally:
+        s.stop()
+    df = s.snapshot().df
+    assert not df.duplicated(subset=["src_port", "dst_port", "tcp_flags"]).any()  # loopback sem cópias
