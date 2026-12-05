@@ -249,3 +249,20 @@ def test_dns_without_question_section(tmp_path):
     an = anomalies.detect_all(df)
     assert list(an["tipo"]) == ["Volume elevado de consultas DNS"]
     assert len(protocols.dns_transactions(df)) == 60
+
+
+@pytest.mark.parametrize("source", ["file", "memory"])
+def test_malformed_packet_does_not_abort(tmp_path, monkeypatch, source):
+    from netscope import parser
+    pkts = [Ether() / IP(src="10.0.0.1", dst="10.0.0.2") / UDP(sport=1000 + i, dport=2000) for i in range(3)]
+    for i, p in enumerate(pkts):
+        p.time = 1000 + i
+    original = parser.extract
+    monkeypatch.setattr(parser, "extract", lambda pkt, n: original(pkt, n) if n != 2 else 1 / 0)
+    if source == "file":
+        wrpcap(str(tmp_path / "m.pcap"), pkts)
+        cap = parser.load_pcap(str(tmp_path / "m.pcap"))
+    else:
+        cap = parser.load_packets(pkts)
+    assert list(cap.df["protocol"]) == ["UDP", "Malformado", "UDP"]
+    assert len(cap.raw) == 3

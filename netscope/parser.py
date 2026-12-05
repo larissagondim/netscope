@@ -296,26 +296,28 @@ def load_pcap(source, max_packets: int | None = None) -> Capture:
     """Lê um arquivo PCAP/PCAPNG (caminho, bytes ou objeto de arquivo)."""
     if isinstance(source, (bytes, bytearray)):
         source = io.BytesIO(source)
-    records, raw, link_cls = [], [], []
     with PcapReader(source) as reader:
-        for i, pkt in enumerate(reader, start=1):
-            if max_packets and i > max_packets:
-                break
-            try:
-                records.append(extract(pkt, i))
-            except Exception as exc:  # pacote malformado não deve derrubar a análise
-                records.append({"no": i, "time": float(pkt.time), "length": len(pkt),
-                                "protocol": "Malformado", "info": f"Erro ao interpretar: {exc}"})
-            raw.append(bytes(pkt))
-            link_cls.append(type(pkt).__name__)
+        return _build(reader, max_packets)
+
+
+def load_packets(packets, max_packets: int | None = None) -> Capture:
+    """Mesmo que ``load_pcap``, mas a partir de pacotes já em memória (captura ao vivo)."""
+    return _build(packets, max_packets)
+
+
+def _build(packets, max_packets: int | None) -> Capture:
+    records, raw, link_cls = [], [], []
+    for i, pkt in enumerate(packets, start=1):
+        if max_packets and i > max_packets:
+            break
+        try:
+            records.append(extract(pkt, i))
+        except Exception as exc:  # pacote malformado não deve derrubar a análise
+            records.append({"no": i, "time": float(pkt.time), "length": len(pkt),
+                            "protocol": "Malformado", "info": f"Erro ao interpretar: {exc}"})
+        raw.append(bytes(pkt))
+        link_cls.append(type(pkt).__name__)
     return Capture(df=to_dataframe(records), raw=raw, link_cls=link_cls)
-
-
-def load_packets(packets) -> Capture:
-    """Mesmo que ``load_pcap``, mas a partir de uma lista de pacotes já em memória (captura ao vivo)."""
-    records = [extract(p, i) for i, p in enumerate(packets, start=1)]
-    return Capture(df=to_dataframe(records), raw=[bytes(p) for p in packets],
-                   link_cls=[type(p).__name__ for p in packets])
 
 
 def to_dataframe(records: list[dict]) -> pd.DataFrame:
