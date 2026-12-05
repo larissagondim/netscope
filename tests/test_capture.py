@@ -6,7 +6,7 @@ Há três níveis:
 * interface Streamlit (``AppTest``) com a captura simulada: botão, mensagens de erro e download;
 * captura real na interface de loopback (marcador ``live``), que precisa de privilégios:
 
-      sudo .venv/bin/python -m pytest -m live -p no:cacheprovider
+      sudo .venv/bin/python -B -m pytest -m live -p no:cacheprovider
 
   Sem privilégios esses testes são pulados.
 """
