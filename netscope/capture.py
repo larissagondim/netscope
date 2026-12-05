@@ -4,10 +4,35 @@ Requer privilégios de administrador (root / Administrador) e, no Windows, o Npc
 """
 from __future__ import annotations
 
+import socket
+import sys
 import tempfile
 from pathlib import Path
 
 from scapy.all import conf, sniff, wrpcap
+
+if sys.platform.startswith("linux"):
+    from scapy.arch.linux import L2ListenSocket, get_last_packet_timestamp
+    from scapy.data import MTU
+
+    class LoopbackListenSocket(L2ListenSocket):
+        """Socket de captura que ignora a cópia de saída dos pacotes (``PACKET_OUTGOING``).
+
+        No Linux, cada pacote enviado pela loopback passa duas vezes pelo socket de captura: ao sair e
+        ao entrar na interface. O ``L2ListenSocket`` do Scapy guarda as duas cópias, e cada pacote
+        apareceria duplicado. O libpcap (tcpdump, Wireshark) descarta a cópia de saída na loopback;
+        aqui é feito o mesmo.
+        """
+
+        def recv_raw(self, x=MTU):
+            pkt, sa_ll, ts = self._recv_raw(self.ins, x)
+            if sa_ll[2] == socket.PACKET_OUTGOING:
+                return None, None, None
+            if ts is None:
+                ts = get_last_packet_timestamp(self.ins)
+            return self.LL, pkt, ts
+else:
+    LoopbackListenSocket = None
 
 
 def interfaces() -> list[str]:
@@ -46,7 +71,10 @@ def live_capture(iface: str | None = None, count: int = 500, timeout: int = 30, 
     Sem privilégios, o Scapy levanta ``PermissionError``.
     """
     bpf = (bpf or "").strip() or None
-    return list(sniff(iface=iface or None, count=count, timeout=timeout, filter=bpf, store=True))
+    kw = {}
+    if LoopbackListenSocket is not None and (iface or default_interface()) == conf.loopback_name:
+        kw["L2socket"] = LoopbackListenSocket
+    return list(sniff(iface=iface or None, count=count, timeout=timeout, filter=bpf, store=True, **kw))
 
 
 def to_pcap_bytes(packets) -> bytes:
