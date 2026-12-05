@@ -238,3 +238,14 @@ def test_icmp_error_quoting_dns_is_icmp(tmp_path):
     assert "TCP 10.0.0.5:40001 → 8.8.8.8:80" in df.iloc[2]["info"]
     tx = protocols.dns_transactions(df)
     assert list(tx["cliente"]) == ["10.0.0.5"] and list(tx["status"]) == ["SEM RESPOSTA"]
+
+
+def test_dns_without_question_section(tmp_path):
+    # Mensagens DNS sem pergunta (qdcount = 0) não criam a coluna dns_qname
+    pkts = [Ether() / IP(src="10.0.0.5", dst="8.8.8.8") / UDP(sport=40000 + i, dport=53) / DNS(qd=[], qdcount=0)
+            for i in range(60)]
+    df = _load(tmp_path, pkts).df
+    assert "dns_qname" not in df
+    an = anomalies.detect_all(df)
+    assert list(an["tipo"]) == ["Volume elevado de consultas DNS"]
+    assert len(protocols.dns_transactions(df)) == 60
