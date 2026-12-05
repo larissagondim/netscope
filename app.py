@@ -5,8 +5,6 @@ Execute com:  streamlit run app.py
 from __future__ import annotations
 
 import io
-import os
-import tempfile
 import zipfile
 from html import escape
 from pathlib import Path
@@ -106,21 +104,21 @@ else:
     from netscope import capture as live
 
     st.sidebar.caption("Requer privilégios de administrador (sudo) e, no Windows, o Npcap.")
-    ifaces = live.interfaces()
-    iface = st.sidebar.selectbox("Interface", ["(padrão)"] + ifaces)
+    default_iface = live.default_interface()
+    iface = st.sidebar.selectbox(
+        "Interface", [None] + live.interfaces(),
+        format_func=lambda n: f"(padrão: {default_iface})" if n is None and default_iface
+        else "(padrão)" if n is None else live.describe(n),
+    )
     count = st.sidebar.number_input("Nº de pacotes", 10, 100000, 500, step=100)
     timeout = st.sidebar.number_input("Tempo máximo (s)", 1, 3600, 30)
     bpf = st.sidebar.text_input("Filtro BPF (opcional)", placeholder="ex.: tcp port 80 or udp port 53")
     if st.sidebar.button("▶Iniciar captura", type="primary"):
         try:
             with st.spinner(f"Capturando até {count} pacotes por {timeout}s…"):
-                pkts = live.live_capture(None if iface == "(padrão)" else iface, int(count), int(timeout), bpf)
+                pkts = live.live_capture(iface, int(count), int(timeout), bpf)
             st.session_state["live"] = load_packets(pkts)
-            buf = tempfile.NamedTemporaryFile(suffix=".pcap", delete=False)
-            buf.close()
-            live.save(pkts, buf.name)
-            st.session_state["live_pcap"] = Path(buf.name).read_bytes()
-            os.unlink(buf.name)
+            st.session_state["live_pcap"] = live.to_pcap_bytes(pkts) if pkts else None
         except PermissionError:
             st.sidebar.error("Permissão negada. Execute o Streamlit com sudo/Administrador.")
         except Exception as exc:  # noqa: BLE001

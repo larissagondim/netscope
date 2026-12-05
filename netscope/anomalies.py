@@ -211,6 +211,8 @@ def detect_dns_anomalies(df: pd.DataFrame, th: Thresholds) -> list[dict]:
     d = df[(df["protocol"] == "DNS")]
     if d.empty or "dns_is_response" not in d:
         return out
+    # As colunas só existem se algum pacote as preencheu (ex.: nenhuma mensagem com seção de pergunta)
+    d = d.assign(**{c: None for c in ("dns_qname", "dns_rcode") if c not in d})
     q = d[d["dns_is_response"] == False].copy()  # noqa: E712
     if not q.empty:
         # 1) Taxa elevada de consultas
