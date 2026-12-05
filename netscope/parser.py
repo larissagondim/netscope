@@ -305,16 +305,21 @@ def load_packets(packets, max_packets: int | None = None) -> Capture:
     return _build(packets, max_packets)
 
 
+def extract_safe(pkt, number: int) -> dict:
+    """``extract`` que não falha: um pacote malformado vira uma linha "Malformado"."""
+    try:
+        return extract(pkt, number)
+    except Exception as exc:  # pacote malformado não deve derrubar a análise
+        return {"no": number, "time": float(pkt.time), "length": len(pkt),
+                "protocol": "Malformado", "info": f"Erro ao interpretar: {exc}"}
+
+
 def _build(packets, max_packets: int | None) -> Capture:
     records, raw, link_cls = [], [], []
     for i, pkt in enumerate(packets, start=1):
         if max_packets and i > max_packets:
             break
-        try:
-            records.append(extract(pkt, i))
-        except Exception as exc:  # pacote malformado não deve derrubar a análise
-            records.append({"no": i, "time": float(pkt.time), "length": len(pkt),
-                            "protocol": "Malformado", "info": f"Erro ao interpretar: {exc}"})
+        records.append(extract_safe(pkt, i))
         raw.append(bytes(pkt))
         link_cls.append(type(pkt).__name__)
     return Capture(df=to_dataframe(records), raw=raw, link_cls=link_cls)
