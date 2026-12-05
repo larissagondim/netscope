@@ -498,6 +498,8 @@ netscope/
   grandes (troca de chaves pós-quântica) que ocupam dois segmentos. Quando o SNI cai no segundo, ele não aparece.
 - O NetScope reconhece HTTP em qualquer porta, mas o Wireshark só disseca como HTTP as portas registradas
   (80, 8080, 3128…). Em portas como 8000, use *Analyze → Decode As* no Wireshark antes de comparar.
+- DNS é reconhecido pela porta (53, e 5353/5355 para mDNS/LLMNR). O Wireshark também reconhece DNS em outras
+  portas UDP por heurística (ex.: `dig @servidor -p 5300`). Nesses casos o NetScope mostra UDP.
 - Apenas HTTP/1.x em texto claro. HTTP/2 e HTTPS aparecem como TLS. HTTP/3 (QUIC, UDP 443) aparece como UDP.
 - O conteúdo cifrado do TLS não é decifrado. Só metadados do handshake são exibidos.
 - A leitura processa alguns milhares de pacotes por segundo. Capturas com centenas de milhares de pacotes
@@ -515,4 +517,4 @@ netscope/
 | "Nenhum pacote corresponde aos filtros" | limpe os filtros da barra lateral. O filtro de IP exige o endereço exato |
 | `ModuleNotFoundError: scapy` (ou outro) | ative o venv (`source .venv/bin/activate`) antes de rodar |
 | Porta 8501 ocupada | `streamlit run app.py --server.port 8600` |
-| Contagens diferentes do Wireshark | veja as [Limitações](#limitações): remontagem TCP, HTTP em porta não padrão e mDNS/LLMNR |
+| Contagens diferentes do Wireshark | veja as [Limitações](#limitações): remontagem TCP, HTTP ou DNS em porta não padrão e mDNS/LLMNR |
