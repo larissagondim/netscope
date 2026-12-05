@@ -216,3 +216,25 @@ def test_icmpv6_recognized(tmp_path):
     assert list(df["protocol"]) == ["ICMPv6"] * 3
     assert list(df["transport"]) == ["ICMPv6"] * 3
     assert list(df["icmp_type"]) == [128, 135, 143]
+
+
+def test_icmp_error_quoting_dns_is_icmp(tmp_path):
+    # "Porta inalcançável" em resposta a uma consulta DNS: o ICMP cita o IP/UDP/DNS originais.
+    # O pacote é ICMP do roteador, não uma consulta DNS feita por ele.
+    from scapy.all import ICMP, IPv6
+    from scapy.layers.inet6 import ICMPv6DestUnreach
+    q = IP(src="10.0.0.5", dst="10.0.0.1") / UDP(sport=40000, dport=53) / DNS(qd=DNSQR(qname="example.com"))
+    pkts = [Ether() / q,
+            Ether() / IP(src="10.0.0.1", dst="10.0.0.5") / ICMP(type=3, code=3) / q,
+            Ether() / IP(src="10.0.0.1", dst="10.0.0.5") / ICMP(type=11) / IP(src="10.0.0.5", dst="8.8.8.8")
+            / TCP(sport=40001, dport=80, flags="S"),
+            Ether() / IPv6(src="fe80::1", dst="fe80::5") / ICMPv6DestUnreach(code=4) / IPv6(src="fe80::5", dst="fe80::1")
+            / UDP(sport=40002, dport=53) / DNS(qd=DNSQR(qname="example.org"))]
+    df = _load(tmp_path, pkts).df
+    assert list(df["protocol"]) == ["DNS", "ICMP", "ICMP", "ICMPv6"]
+    assert list(df["transport"]) == ["UDP", "ICMP", "ICMP", "ICMPv6"]
+    assert df["src_port"].isna().tolist() == [False, True, True, True]
+    assert "UDP 10.0.0.5:40000 → 10.0.0.1:53" in df.iloc[1]["info"]
+    assert "TCP 10.0.0.5:40001 → 8.8.8.8:80" in df.iloc[2]["info"]
+    tx = protocols.dns_transactions(df)
+    assert list(tx["cliente"]) == ["10.0.0.5"] and list(tx["status"]) == ["SEM RESPOSTA"]

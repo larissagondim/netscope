@@ -21,7 +21,8 @@ from scapy.all import (
     IPv6,
     PcapReader,
 )
-from scapy.layers.inet6 import _ICMPv6
+from scapy.layers.inet import IPerror, TCPerror, UDPerror
+from scapy.layers.inet6 import IPerror6, _ICMPv6
 from scapy.packet import NoPayload
 from scapy.layers.llmnr import LLMNRQuery, LLMNRResponse
 import scapy.all as scapy_all
@@ -157,6 +158,18 @@ def _icmpv6_layer(ip):
     return None
 
 
+def _quoted(icmp) -> str:
+    """Resumo do pacote original citado em uma mensagem de erro ICMP/ICMPv6 (ex.: destino inalcançável)."""
+    inner = icmp.payload
+    if not isinstance(inner, (IPerror, IPerror6)):
+        return ""
+    l4 = inner.payload
+    if isinstance(l4, (TCPerror, UDPerror)):
+        proto = "TCP" if isinstance(l4, TCPerror) else "UDP"
+        return f" [original: {proto} {inner.src}:{l4.sport} → {inner.dst}:{l4.dport}]"
+    return f" [original: {inner.src} → {inner.dst}]"
+
+
 def tcp_flags_str(flags) -> str:
     s = str(flags)
     return ",".join(name for letter, name in TCP_FLAG_NAMES if letter in s)
@@ -200,14 +213,15 @@ def extract(pkt, number: int) -> dict:
         return rec
 
     payload = b""
+    l4 = None  # camada TCP/UDP do próprio pacote (não a citada dentro de um erro ICMP)
     if TCP in pkt:
-        t = pkt[TCP]
+        t = l4 = pkt[TCP]
         payload = bytes(t.payload)
         rec.update(transport="TCP", protocol="TCP", src_port=t.sport, dst_port=t.dport,
                    tcp_flags=tcp_flags_str(t.flags), tcp_seq=t.seq, tcp_ack=t.ack, tcp_window=t.window)
         rec["info"] = f"{t.sport} → {t.dport} [{rec['tcp_flags']}] Seq={t.seq} Ack={t.ack} Win={t.window} Len={len(payload)}"
     elif UDP in pkt:
-        u = pkt[UDP]
+        u = l4 = pkt[UDP]
         payload = bytes(u.payload)
         rec.update(transport="UDP", protocol="UDP", src_port=u.sport, dst_port=u.dport)
         rec["info"] = f"{u.sport} → {u.dport} Len={len(payload)}"
@@ -215,14 +229,18 @@ def extract(pkt, number: int) -> dict:
         ic = pkt[ICMP]
         rec.update(transport="ICMP", protocol="ICMP", icmp_type=ic.type, icmp_code=ic.code)
         names = {0: "Echo reply", 8: "Echo request", 3: "Destination unreachable", 11: "Time exceeded"}
-        rec["info"] = f"{names.get(ic.type, 'type ' + str(ic.type))} (code {ic.code})"
+        rec["info"] = f"{names.get(ic.type, 'type ' + str(ic.type))} (code {ic.code})" + _quoted(ic)
     elif (ic := _icmpv6_layer(ip)) is not None:
         rec.update(transport="ICMPv6", protocol="ICMPv6", icmp_type=ic.type, icmp_code=getattr(ic, "code", None))
-        rec["info"] = ic.name
+        rec["info"] = ic.name + _quoted(ic)
     rec["payload_len"] = len(payload)
+    if l4 is None:
+        return rec
 
     # ---- Camada de aplicação ----
-    d = next((pkt.getlayer(c) for c in (DNS, LLMNRQuery, LLMNRResponse) if pkt.haslayer(c)), None)
+    # Procurada só dentro do TCP/UDP do pacote: mensagens de erro ICMP (ex.: porta inalcançável)
+    # carregam o início do pacote original, que pode conter uma consulta DNS que não é deste pacote.
+    d = next((l4.getlayer(c) for c in (DNS, LLMNRQuery, LLMNRResponse) if l4.haslayer(c)), None)
     if d is not None:
         label = "DNS"
         for port in (rec["src_port"], rec["dst_port"]):
