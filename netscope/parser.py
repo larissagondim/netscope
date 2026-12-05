@@ -22,6 +22,7 @@ from scapy.all import (
     PcapReader,
 )
 from scapy.layers.inet6 import _ICMPv6
+from scapy.packet import NoPayload
 from scapy.layers.llmnr import LLMNRQuery, LLMNRResponse
 import scapy.all as scapy_all
 
@@ -142,6 +143,20 @@ def parse_tls(payload: bytes) -> dict | None:
     return out
 
 
+def _icmpv6_layer(ip):
+    """Primeira camada ICMPv6 depois do IPv6 (pulando cabeçalhos de extensão), ou ``None``.
+
+    Cada mensagem ICMPv6 é uma classe própria do Scapy (ICMPv6EchoRequest, ICMPv6ND_NS…) que herda
+    de ``_ICMPv6``. ``haslayer(_ICMPv6)`` compara a classe exata e não encontra nenhuma delas.
+    """
+    layer = ip.payload
+    while not isinstance(layer, NoPayload):
+        if isinstance(layer, _ICMPv6):
+            return layer
+        layer = layer.payload
+    return None
+
+
 def tcp_flags_str(flags) -> str:
     s = str(flags)
     return ",".join(name for letter, name in TCP_FLAG_NAMES if letter in s)
@@ -201,8 +216,7 @@ def extract(pkt, number: int) -> dict:
         rec.update(transport="ICMP", protocol="ICMP", icmp_type=ic.type, icmp_code=ic.code)
         names = {0: "Echo reply", 8: "Echo request", 3: "Destination unreachable", 11: "Time exceeded"}
         rec["info"] = f"{names.get(ic.type, 'type ' + str(ic.type))} (code {ic.code})"
-    elif pkt.haslayer(_ICMPv6):
-        ic = pkt.getlayer(_ICMPv6)
+    elif (ic := _icmpv6_layer(ip)) is not None:
         rec.update(transport="ICMPv6", protocol="ICMPv6", icmp_type=ic.type, icmp_code=getattr(ic, "code", None))
         rec["info"] = ic.name
     rec["payload_len"] = len(payload)

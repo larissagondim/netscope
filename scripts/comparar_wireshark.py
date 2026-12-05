@@ -29,6 +29,7 @@ CHECKS = [
     ("TCP", "tcp", lambda df: int((df["transport"] == "TCP").sum())),
     ("UDP", "udp", lambda df: int((df["transport"] == "UDP").sum())),
     ("ICMP", "icmp", lambda df: int((df["transport"] == "ICMP").sum())),
+    ("ICMPv6", "icmpv6", lambda df: int((df["transport"] == "ICMPv6").sum())),
     ("ARP", "arp", lambda df: int((df["protocol"] == "ARP").sum())),
     # mDNS e LLMNR usam o formato DNS, mas o Wireshark os exibe como protocolos próprios
     ("DNS", "dns && !mdns && !llmnr", lambda df: int((df["protocol"] == "DNS").sum())),

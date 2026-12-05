@@ -203,3 +203,16 @@ def test_tls_servers_with_port_reuse(cap):
     hs = protocols.tls_handshakes(cap.df)
     ch = hs[hs["tls_handshake"] == "ClientHello"]["tls_sni"].value_counts()
     assert srv["conexoes"].to_dict() == ch.to_dict() == {"www.google.com": 6, "ufpb.br": 6}
+
+
+def test_icmpv6_recognized(tmp_path):
+    # NDP e ping6 são subclasses de _ICMPv6 no Scapy: haslayer(_ICMPv6) não os encontra
+    from scapy.all import IPv6, IPv6ExtHdrHopByHop
+    from scapy.layers.inet6 import ICMPv6EchoRequest, ICMPv6ND_NS, ICMPv6MLReport2
+    pkts = [Ether() / IPv6(src="fe80::1", dst="fe80::2") / ICMPv6EchoRequest(),
+            Ether() / IPv6(src="fe80::1", dst="ff02::1:ff00:2") / ICMPv6ND_NS(tgt="fe80::2"),
+            Ether() / IPv6(src="fe80::1", dst="ff02::16") / IPv6ExtHdrHopByHop() / ICMPv6MLReport2()]
+    df = _load(tmp_path, pkts).df
+    assert list(df["protocol"]) == ["ICMPv6"] * 3
+    assert list(df["transport"]) == ["ICMPv6"] * 3
+    assert list(df["icmp_type"]) == [128, 135, 143]
