@@ -228,13 +228,18 @@ Pare com `Ctrl+C`.
 **Captura ao vivo pelo próprio NetScope.** Exige privilégios para abrir a interface em modo de captura:
 
 ```bash
-sudo .venv/bin/streamlit run app.py      # Linux/macOS: use o streamlit do venv, não o do sistema
+sudo .venv/bin/streamlit run app.py --server.headless true   # Linux/macOS: use o streamlit do venv
 ```
+
+Com `--server.headless true` o navegador não é aberto como root. Acesse `http://localhost:8501` no seu
+navegador normal.
 
 No Windows, instale o [Npcap](https://npcap.com) e abra o terminal como Administrador. Na barra lateral,
 escolha a interface, o número de pacotes, o tempo máximo e, se quiser, um filtro BPF (ex.: `tcp port 443`).
-Depois clique em **Iniciar captura**. O botão **Salvar captura (.pcap)** guarda o resultado para abrir
-depois no Wireshark.
+Depois clique em **Iniciar captura**. A tela fica em "Capturando…" até atingir o número de pacotes ou o tempo
+máximo. Só então as abas são preenchidas: os pacotes não aparecem um a um enquanto chegam. Para capturar de
+novo, clique outra vez no botão. O botão **Salvar captura (.pcap)** guarda o resultado para abrir depois no
+Wireshark.
 
 Para testar sem gerar tráfego externo, capture na interface `lo` (loopback) enquanto roda o experimento
 *HTTP em texto claro* da seção [Validação](#experimentos-controlados-sugeridos). Na loopback cada pacote
@@ -438,6 +443,13 @@ TCP RST                      206        206  OK
 
 Como o PCAP de exemplo foi gerado pelo próprio projeto, a validação é mais forte com **capturas reais**.
 Rode o script nas capturas dos experimentos abaixo.
+
+Resultados com capturas reais:
+
+| Captura | Conteúdo | Resultado |
+|---|---|---|
+| Loopback, 30 pacotes (gravada pelo próprio NetScope) | DNS para porta fechada (erros ICMP e ICMPv6), ping IPv4/IPv6, HTTP, TCP recusado | 16 de 16 métricas conferem |
+| Wi-Fi, 40 s, 2.281 pacotes (`dumpcap`) | navegação HTTP/HTTPS, DNS, ping, NDP, erro ICMP do roteador | 14 de 16 conferem. As 2 diferenças são o mesmo pacote: uma consulta DNS para a porta 5999, que o Wireshark reconhece como DNS por heurística e o NetScope mostra como UDP (veja [Limitações](#limitações)) |
 
 ### Experimentos controlados sugeridos
 
