@@ -27,7 +27,7 @@ Projeto da disciplina de Redes de Computadores. Bacharelado em Ciência da Compu
 
 | Requisito do projeto | Onde está |
 |---|---|
-| Leitura de PCAP/PCAPNG (TCP, UDP, ICMP, ARP, DNS, mDNS, LLMNR, HTTP, TLS) | `netscope/parser.py` |
+| Leitura de PCAP/PCAPNG (TCP, UDP, ICMP, ICMPv6, ARP, DNS, mDNS, LLMNR, HTTP, TLS) | `netscope/parser.py` |
 | Estatísticas: pacotes, bytes, protocolos, IPs, portas, evolução temporal | `netscope/stats.py`, aba **Visão geral** |
 | Inspeção individual de pacotes: cabeçalhos, campos, encapsulamento, hexdump | `netscope/packet_view.py`, aba **Inspeção** |
 | DNS: consultas × respostas, tempo de resposta, NXDOMAIN | `protocols.dns_transactions` |
@@ -36,7 +36,7 @@ Projeto da disciplina de Redes de Computadores. Bacharelado em Ciência da Compu
 | TLS: versão, ClientHello/ServerHello, SNI | `protocols.tls_handshakes` / `tls_servers` |
 | Anomalias: varredura de portas/hosts, excesso de SYN, DNS incomum, NXDOMAIN, ARP spoofing, ICMP flood | `netscope/anomalies.py`, aba **Anomalias** |
 | Exportação CSV (individual ou .zip com tudo) | aba **Exportar** |
-| Captura em tempo real (opcional) | `netscope/capture.py`, fonte **Captura ao vivo** |
+| Captura em tempo real (opcional), contínua com painel atualizado a cada segundo ou em lote | `netscope/capture.py`, fonte **Captura ao vivo**, testada em `tests/test_capture.py` |
 | Validação contra o Wireshark | `scripts/comparar_wireshark.py` |
 
 ## Instalação
@@ -228,13 +228,35 @@ Pare com `Ctrl+C`.
 **Captura ao vivo pelo próprio NetScope.** Exige privilégios para abrir a interface em modo de captura:
 
 ```bash
-sudo .venv/bin/streamlit run app.py      # Linux/macOS: use o streamlit do venv, não o do sistema
+sudo .venv/bin/streamlit run app.py --server.headless true   # Linux/macOS: use o streamlit do venv
 ```
 
+Com `--server.headless true` o navegador não é aberto como root. Acesse `http://localhost:8501` no seu
+navegador normal.
+
 No Windows, instale o [Npcap](https://npcap.com) e abra o terminal como Administrador. Na barra lateral,
-escolha a interface, o número de pacotes, o tempo máximo e, se quiser, um filtro BPF (ex.: `tcp port 443`).
-Depois clique em **Iniciar captura**. O botão **Salvar captura (.pcap)** guarda o resultado para abrir
-depois no Wireshark.
+escolha a interface e, se quiser, um filtro BPF (ex.: `tcp port 443`). Há dois modos:
+
+| Modo | Como funciona |
+|---|---|
+| **Contínua** (padrão) | captura até você clicar em **Parar captura**. Um painel se atualiza a cada segundo com pacotes, bytes, taxa atual, pacotes por segundo nos últimos 60 s, protocolos, **anomalias detectadas até o momento** e os últimos pacotes. Ao parar, a captura abre nas abas de análise. Para por conta própria após o tempo de *Parar automaticamente após* (padrão 300 s) ou 50 mil pacotes, porque a captura roda como administrador e não deve ficar ligada se a página for fechada |
+| **Lote** | captura N pacotes ou até o tempo máximo. A tela fica em "Capturando…" e só então as abas são preenchidas |
+
+O botão **Salvar captura (.pcap)** guarda o resultado para abrir depois no Wireshark. Se o kernel descartar
+pacotes por falta de espaço no buffer de captura (tráfego muito intenso), o painel avisa quantos. Nesse caso,
+use um filtro BPF para reduzir o volume.
+
+Para ver uma anomalia surgir durante a captura, inicie a captura contínua na interface `lo` e, em outro
+terminal, faça uma varredura de portas no próprio computador. Em cerca de um segundo aparece "Varredura de
+portas", severidade Alta:
+
+```bash
+for p in $(seq 1 200); do (echo > /dev/tcp/127.0.0.1/$p) 2>/dev/null; done
+```
+
+Para testar sem gerar tráfego externo, capture na interface `lo` (loopback) enquanto roda o experimento
+*HTTP em texto claro* da seção [Validação](#experimentos-controlados-sugeridos). Na loopback cada pacote
+aparece uma vez, como no Wireshark.
 
 Nesse modo, a aplicação web inteira roda como administrador. Sempre que possível, prefira capturar com o
 Wireshark ou o tcpdump e enviar o arquivo.
@@ -257,6 +279,9 @@ PCAP ──► parser.py ──► DataFrame (1 linha por pacote) ──┬─�
    (ARP → ICMP → TCP/UDP → DNS/HTTP/TLS).
    - Mensagens no formato DNS nas portas 5353 e 5355 são rotuladas **MDNS** e **LLMNR**, como no Wireshark,
      e ficam fora das análises e anomalias de DNS.
+   - Mensagens de erro ICMP/ICMPv6 (destino inalcançável, TTL excedido) carregam o início do pacote que as
+     causou. Elas contam como **ICMP**, e a coluna *Info* mostra o pacote original
+     (ex.: `[original: UDP 10.0.0.5:40000 → 10.0.0.1:53]`). O DNS citado ali não conta como consulta.
    - **HTTP** é reconhecido pela linha inicial (`GET …`, `HTTP/1.1 …`), em qualquer porta.
    - **TLS** é reconhecido pelo cabeçalho de registro (tipo 20–23, versão `0x03xx`). O ClientHello é
      interpretado manualmente para extrair o **SNI** e a versão anunciada na extensão `supported_versions`,
@@ -272,6 +297,11 @@ PCAP ──► parser.py ──► DataFrame (1 linha por pacote) ──┬─�
 6. **TLS**: cada ClientHello é ligado ao primeiro ServerHello seguinte na mesma 4-tupla, para obter a versão
    negociada.
 7. **Anomalias**: regras sobre uma **janela deslizante** de tempo, explicadas na próxima seção.
+8. **Captura contínua** (`capture.LiveSession`): uma thread só lê o socket de captura e guarda os pacotes.
+   Interpretar cada pacote ali deixaria a leitura lenta, e em rajadas o kernel descartaria pacotes com o buffer
+   cheio. A cada segundo, um *fragment* do Streamlit (`st.fragment(run_every=1)`) pede um `snapshot()`, que
+   interpreta só os pacotes novos, e redesenha apenas o painel ao vivo. O socket usa um buffer de recepção de
+   8 MB, e os descartes do kernel são lidos de `PACKET_STATISTICS` (Linux), como faz o `dumpcap`.
 
 ## Regras de anomalia
 
@@ -368,7 +398,32 @@ python -m pytest -q
 Os testes geram o PCAP sintético e verificam contagens por protocolo, o pareamento DNS, os handshakes TCP, HTTP,
 TLS, a detecção de cada anomalia e a ausência de falsos positivos em tráfego normal. Também cobrem casos de
 borda: varredura que cruza a fronteira de uma janela fixa, mDNS/LLMNR, reuso de portas TCP, retransmissão de
-SYN, VLAN (802.1Q) e capturas Linux cooked (`tcpdump -i any`).
+SYN, VLAN (802.1Q), capturas Linux cooked (`tcpdump -i any`), ICMPv6, erros ICMP que citam outro pacote,
+DNS sem seção de pergunta e pacotes que falham na leitura.
+
+### Testes da captura ao vivo
+
+`tests/test_capture.py` testa a captura em três níveis:
+
+| Nível | O que verifica | Privilégios |
+|---|---|---|
+| Módulo `capture.py` | parâmetros do `sniff`, filtro BPF em branco, erro de permissão, limite de pacotes. Uma captura reproduzida pelo `sniff` do Scapy dá a mesma análise em memória e no `.pcap` de *Salvar captura* | não |
+| Captura contínua (`LiveSession`) com fonte simulada | pacotes disponíveis enquanto chegam, *Parar* em menos de 1 s, limite de pacotes e de tempo, erro durante a captura, erro de permissão ao iniciar, resultado igual ao da leitura do arquivo | não |
+| Interface (Streamlit `AppTest`) | fonte *Captura ao vivo* com a captura simulada, nos dois modos: botões Iniciar/Parar, interface e filtro escolhidos, painel acompanhando a captura, análise completa ao parar, mensagens de erro, captura vazia, botão de download | não |
+| Captura real na loopback | tráfego UDP e uma conexão TCP com HTTP, gerados pelo próprio teste e capturados na `lo`: handshake completo, encerramento por FIN, HTTP reconhecido, nenhuma anomalia. Na captura contínua, uma varredura de 200 portas é detectada **com a captura ainda em andamento**, sem pacotes duplicados | **sim** |
+
+Sem privilégios, os testes de captura real aparecem como *skipped* no `python -m pytest`. Para rodá-los:
+
+```bash
+sudo .venv/bin/python -B -m pytest -m live -p no:cacheprovider
+```
+
+`-B` e `-p no:cacheprovider` evitam que o root deixe arquivos de cache no projeto. No Linux, quando o
+kernel permite *user namespaces*, também dá para rodar sem `sudo`, em uma rede isolada com loopback própria:
+
+```bash
+unshare -rn sh -c 'ip link set lo up; .venv/bin/python -m pytest -m live -p no:cacheprovider'
+```
 
 O PCAP de exemplo pode ser recriado com `python scripts/gerar_pcap_exemplo.py exemplos/exemplo_netscope.pcap`.
 
@@ -381,8 +436,9 @@ python scripts/comparar_wireshark.py exemplos/exemplo_netscope.pcap
 python scripts/comparar_wireshark.py minha_captura.pcap
 ```
 
-O script conta pacotes no NetScope e aplica o filtro de exibição equivalente no `tshark`. Resultado com o PCAP
-de exemplo (todas as métricas conferem):
+O script conta pacotes no NetScope e aplica o filtro de exibição equivalente no `tshark`. O Wireshark também
+aplica filtros como `udp` e `dns` ao pacote citado dentro de um erro ICMP, por isso o script exclui os quadros
+ICMP desses filtros. Resultado com o PCAP de exemplo (todas as métricas conferem):
 
 ```
 Métrica                 NetScope  Wireshark  Resultado
@@ -390,6 +446,7 @@ Total de pacotes            1225       1225  OK
 TCP                          986        986  OK
 UDP                          186        186  OK
 ICMP                          36         36  OK
+ICMPv6                         0          0  OK
 ARP                           17         17  OK
 DNS                          186        186  OK
 MDNS                           0          0  OK
@@ -405,6 +462,13 @@ TCP RST                      206        206  OK
 
 Como o PCAP de exemplo foi gerado pelo próprio projeto, a validação é mais forte com **capturas reais**.
 Rode o script nas capturas dos experimentos abaixo.
+
+Resultados com capturas reais:
+
+| Captura | Conteúdo | Resultado |
+|---|---|---|
+| Loopback, 30 pacotes (gravada pelo próprio NetScope) | DNS para porta fechada (erros ICMP e ICMPv6), ping IPv4/IPv6, HTTP, TCP recusado | 16 de 16 métricas conferem |
+| Wi-Fi, 40 s, 2.281 pacotes (`dumpcap`) | navegação HTTP/HTTPS, DNS, ping, NDP, erro ICMP do roteador | 14 de 16 conferem. As 2 diferenças são o mesmo pacote: uma consulta DNS para a porta 5999, que o Wireshark reconhece como DNS por heurística e o NetScope mostra como UDP (veja [Limitações](#limitações)) |
 
 ### Experimentos controlados sugeridos
 
@@ -437,7 +501,10 @@ netscope/
 ├── assets/                     # ícone e CSS da interface
 ├── .streamlit/config.toml      # tema da interface
 ├── exemplos/exemplo_netscope.pcap
-└── tests/test_netscope.py      # testes automatizados (pytest)
+└── tests/
+    ├── test_netscope.py        # leitura, análises e anomalias (pytest)
+    ├── test_capture.py         # captura ao vivo: módulo, interface e captura real na loopback
+    └── conftest.py             # marcador "live" (testes que exigem root)
 ```
 
 ## Conceitos de redes usados
@@ -462,8 +529,12 @@ netscope/
   grandes (troca de chaves pós-quântica) que ocupam dois segmentos. Quando o SNI cai no segundo, ele não aparece.
 - O NetScope reconhece HTTP em qualquer porta, mas o Wireshark só disseca como HTTP as portas registradas
   (80, 8080, 3128…). Em portas como 8000, use *Analyze → Decode As* no Wireshark antes de comparar.
+- DNS é reconhecido pela porta (53, e 5353/5355 para mDNS/LLMNR). O Wireshark também reconhece DNS em outras
+  portas UDP por heurística (ex.: `dig @servidor -p 5300`). Nesses casos o NetScope mostra UDP.
 - Apenas HTTP/1.x em texto claro. HTTP/2 e HTTPS aparecem como TLS. HTTP/3 (QUIC, UDP 443) aparece como UDP.
 - O conteúdo cifrado do TLS não é decifrado. Só metadados do handshake são exibidos.
+- Na captura contínua, o painel ao vivo procura anomalias nos 20 mil pacotes mais recentes; a análise completa
+  é feita ao parar. Em redes muito movimentadas, use um filtro BPF.
 - A leitura processa alguns milhares de pacotes por segundo. Capturas com centenas de milhares de pacotes
   levam minutos e consomem bastante memória. Use o *Limite de pacotes*.
 
@@ -474,8 +545,9 @@ netscope/
 | Upload recusado por passar de 200 MB | rode com `--server.maxUploadSize 1000` ou divida a captura em arquivos de 100 mil pacotes (`editcap -c 100000 grande.pcapng parte.pcapng`) |
 | Leitura muito lenta | use o *Limite de pacotes* ou capture com filtro (ex.: `tcpdump … 'not port 22'`) |
 | Captura ao vivo: "Permissão negada" | rode com `sudo .venv/bin/streamlit run app.py`. No Windows, como Administrador e com o Npcap instalado |
+| Captura ao vivo: "Cannot set filter" | o filtro BPF tem erro de sintaxe. Teste-o com `tcpdump -d '<filtro>'` ou deixe o campo vazio |
 | `sudo: streamlit: command not found` | o `sudo` não enxerga o venv. Use o caminho completo `.venv/bin/streamlit` |
 | "Nenhum pacote corresponde aos filtros" | limpe os filtros da barra lateral. O filtro de IP exige o endereço exato |
 | `ModuleNotFoundError: scapy` (ou outro) | ative o venv (`source .venv/bin/activate`) antes de rodar |
 | Porta 8501 ocupada | `streamlit run app.py --server.port 8600` |
-| Contagens diferentes do Wireshark | veja as [Limitações](#limitações): remontagem TCP, HTTP em porta não padrão e mDNS/LLMNR |
+| Contagens diferentes do Wireshark | veja as [Limitações](#limitações): remontagem TCP, HTTP ou DNS em porta não padrão e mDNS/LLMNR |

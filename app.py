@@ -5,8 +5,7 @@ Execute com:  streamlit run app.py
 from __future__ import annotations
 
 import io
-import os
-import tempfile
+import time
 import zipfile
 from html import escape
 from pathlib import Path
@@ -16,7 +15,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from netscope import anomalies, packet_view, protocols, stats
+from netscope import anomalies, live_chart, packet_view, protocols, stats
 from netscope.parser import Capture, load_packets, load_pcap, rebuild_packet
 
 ROOT = Path(__file__).parent
@@ -70,6 +69,77 @@ def download(df: pd.DataFrame, name: str, label: str = "⬇Exportar CSV", key: s
 
 
 # --------------------------------------------------------------------------- #
+# Captura contínua: painel atualizado a cada segundo
+# --------------------------------------------------------------------------- #
+LIVE_WINDOW_S = 60        # janela do gráfico ao vivo
+LIVE_RATE_S = 5           # janela da taxa "atual"
+LIVE_ANALYSIS_MAX = 20000  # pacotes mais recentes usados na detecção ao vivo
+LIVE_COLS = {"no": "Nº", "rel_time": "Tempo (s)", "src_ip": "Origem", "src_port": "Porta orig.",
+             "dst_ip": "Destino", "dst_port": "Porta dest.", "protocol": "Protocolo", "length": "Tamanho",
+             "info": "Info"}
+
+
+@st.fragment(run_every=1.0)
+def live_panel(sess, iface_label: str) -> None:
+    """Redesenhado a cada segundo enquanto a captura contínua roda. O resto da página não é refeito."""
+    if not sess.running:
+        st.rerun()  # captura terminou (parada, limite ou erro): recarrega a página com a análise completa
+    df = sess.snapshot().df
+    st.html(
+        f'<header class="ns-capture"><div class="ns-capture-name">{BRAND_ICON}'
+        f'<h1>Capturando em {escape(iface_label)}</h1></div>'
+        f'<span class="ns-count">● ao vivo · {sess.elapsed:.0f} s · {len(df):,} pacotes</span></header>'
+    )
+    capture_warning = st.empty()  # Mantém a posição dos gráficos quando aparece um aviso.
+    if sess.dropped:
+        capture_warning.warning(
+            f"O kernel descartou {sess.dropped:,} pacotes (buffer de captura cheio). Use um filtro BPF "
+            "para reduzir o volume.", icon=":material/warning:",
+        )
+    if df.empty:
+        st.info("Aguardando pacotes… Gere tráfego (navegue, faça um ping) ou confira a interface e o filtro BPF.")
+        return
+
+    now = time.time()
+    recent = df[df["time"] >= now - LIVE_RATE_S]
+    summ = stats.summary(df)
+    with st.container(key="live_metrics"):
+        c = st.columns(6)
+        c[0].metric("Pacotes", f"{len(df):,}")
+        c[1].metric("Bytes", fmt_bytes(summ["bytes"]))
+        c[2].metric("Duração", f"{sess.elapsed:.0f} s")
+        c[3].metric(f"Taxa (últimos {LIVE_RATE_S} s)", fmt_rate(recent["length"].sum() * 8 / LIVE_RATE_S))
+        c[4].metric(f"Pacotes/s (últimos {LIVE_RATE_S} s)", f"{len(recent) / LIVE_RATE_S:,.1f}")
+        c[5].metric("Hosts (IPs)", summ["hosts"])
+
+    col1, col2 = st.columns([3, 2])
+    with col1:
+        win = df[df["time"] >= now - LIVE_WINDOW_S]
+        tl = stats.timeline(win, 1.0) if not win.empty else pd.DataFrame(columns=["t", "pacotes", "protocol"])
+        fig = px.bar(tl, x="t", y="pacotes", color="protocol",
+                     title=f"Pacotes por segundo (últimos {LIVE_WINDOW_S} s)",
+                     labels={"t": "tempo desde o início (s)", "protocol": "protocolo"})
+        live_chart.render(fig, key=f"live_timeline_{id(sess)}")
+    with col2:
+        dist = stats.protocol_distribution(df)
+        fig = px.bar(dist.sort_values("pacotes"), x="pacotes", y="protocolo", orientation="h",
+                     title="Protocolos (captura inteira)")
+        live_chart.render(fig, key=f"live_protocols_{id(sess)}")
+
+    an = anomalies.detect_all(df.tail(LIVE_ANALYSIS_MAX))
+    if an.empty:
+        st.success("Nenhuma anomalia até agora, com os limiares padrão.", icon=":material/check_circle:")
+    else:
+        st.error(f"{len(an)} anomalia(s) detectada(s) até agora", icon=":material/warning:")
+        st.dataframe(an[["severidade", "tipo", "origem", "alvo", "evidencia"]], hide_index=True)
+
+    st.markdown("##### Últimos pacotes")
+    last = df.tail(20).iloc[::-1][list(LIVE_COLS)].rename(columns=LIVE_COLS)
+    st.dataframe(last, hide_index=True, column_config={"Tempo (s)": st.column_config.NumberColumn(format="%.3f")})
+    st.caption("Clique em **Parar captura** na barra lateral para abrir a captura nas abas de análise.")
+
+
+# --------------------------------------------------------------------------- #
 # Barra lateral: fonte de dados
 # --------------------------------------------------------------------------- #
 st.sidebar.html(
@@ -106,21 +176,64 @@ else:
     from netscope import capture as live
 
     st.sidebar.caption("Requer privilégios de administrador (sudo) e, no Windows, o Npcap.")
-    ifaces = live.interfaces()
-    iface = st.sidebar.selectbox("Interface", ["(padrão)"] + ifaces)
+    sess = st.session_state.get("stream")
+    streaming = sess is not None and sess.running
+    mode = st.sidebar.radio("Modo", ["Contínua", "Lote"], key="live_mode", horizontal=True, disabled=streaming,
+                            help="**Contínua**: mostra os pacotes enquanto chegam, até você parar. "
+                                 "**Lote**: captura N pacotes ou até o tempo máximo e só então mostra o resultado.")
+    default_iface = live.default_interface()
+    iface = st.sidebar.selectbox(
+        "Interface", [None] + live.interfaces(), disabled=streaming,
+        format_func=lambda n: f"(padrão: {default_iface})" if n is None and default_iface
+        else "(padrão)" if n is None else live.describe(n),
+    )
+    iface_label = iface or default_iface or "interface padrão"
+
+if source == "Captura ao vivo" and mode == "Contínua":
+    max_s = st.sidebar.number_input("Parar automaticamente após (s)", 10, 3600, 300, step=60, disabled=streaming,
+                                    help="Proteção: a captura roda como administrador e não deve ficar ligada "
+                                         "se a página for fechada.")
+    bpf = st.sidebar.text_input("Filtro BPF (opcional)", placeholder="ex.: tcp port 80 or udp port 53",
+                                disabled=streaming)
+    if streaming:
+        st.sidebar.button("Parar captura", type="primary", icon=":material/stop:", on_click=sess.stop)
+    elif st.sidebar.button("Iniciar captura", type="primary", icon=":material/play_arrow:"):
+        try:
+            sess = live.LiveSession(iface, bpf, max_seconds=int(max_s)).start()
+            st.session_state["stream"] = sess
+            st.session_state.pop("stream_pcap", None)
+            st.rerun()  # redesenha a barra lateral com o botão "Parar" (depois, só o painel é atualizado)
+        except PermissionError:
+            st.sidebar.error("Permissão negada. Execute o Streamlit com sudo/Administrador.")
+        except Exception as exc:  # noqa: BLE001
+            st.sidebar.error(f"Falha na captura: {exc}")
+    sess = st.session_state.get("stream")
+    if sess is not None and sess.running:
+        live_panel(sess, iface_label)
+        st.stop()
+    if sess is not None:
+        if sess.error is not None:
+            st.sidebar.error(f"Falha na captura: {sess.error}")
+        else:
+            st.sidebar.caption(f"Captura encerrada ({sess.stop_reason}): {len(sess):,} pacotes"
+                               + (f", {sess.dropped:,} descartados pelo kernel." if sess.dropped else "."))
+        capture = sess.snapshot()
+        source_name = "captura_continua.pcap"
+        if len(sess):
+            if st.session_state.get("stream_pcap", (None,))[0] is not sess:
+                st.session_state["stream_pcap"] = (sess, sess.to_pcap_bytes())
+            st.sidebar.download_button("Salvar captura (.pcap)", st.session_state["stream_pcap"][1],
+                                       file_name="captura_netscope.pcap", icon=":material/download:")
+elif source == "Captura ao vivo":
     count = st.sidebar.number_input("Nº de pacotes", 10, 100000, 500, step=100)
     timeout = st.sidebar.number_input("Tempo máximo (s)", 1, 3600, 30)
     bpf = st.sidebar.text_input("Filtro BPF (opcional)", placeholder="ex.: tcp port 80 or udp port 53")
     if st.sidebar.button("▶Iniciar captura", type="primary"):
         try:
             with st.spinner(f"Capturando até {count} pacotes por {timeout}s…"):
-                pkts = live.live_capture(None if iface == "(padrão)" else iface, int(count), int(timeout), bpf)
+                pkts = live.live_capture(iface, int(count), int(timeout), bpf)
             st.session_state["live"] = load_packets(pkts)
-            buf = tempfile.NamedTemporaryFile(suffix=".pcap", delete=False)
-            buf.close()
-            live.save(pkts, buf.name)
-            st.session_state["live_pcap"] = Path(buf.name).read_bytes()
-            os.unlink(buf.name)
+            st.session_state["live_pcap"] = live.to_pcap_bytes(pkts) if pkts else None
         except PermissionError:
             st.sidebar.error("Permissão negada. Execute o Streamlit com sudo/Administrador.")
         except Exception as exc:  # noqa: BLE001
