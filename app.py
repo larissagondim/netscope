@@ -15,7 +15,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from netscope import anomalies, packet_view, protocols, stats
+from netscope import anomalies, live_chart, packet_view, protocols, stats
 from netscope.parser import Capture, load_packets, load_pcap, rebuild_packet
 
 ROOT = Path(__file__).parent
@@ -90,9 +90,12 @@ def live_panel(sess, iface_label: str) -> None:
         f'<h1>Capturando em {escape(iface_label)}</h1></div>'
         f'<span class="ns-count">● ao vivo · {sess.elapsed:.0f} s · {len(df):,} pacotes</span></header>'
     )
+    capture_warning = st.empty()  # Mantém a posição dos gráficos quando aparece um aviso.
     if sess.dropped:
-        st.warning(f"O kernel descartou {sess.dropped:,} pacotes (buffer de captura cheio). Use um filtro BPF "
-                   "para reduzir o volume.", icon=":material/warning:")
+        capture_warning.warning(
+            f"O kernel descartou {sess.dropped:,} pacotes (buffer de captura cheio). Use um filtro BPF "
+            "para reduzir o volume.", icon=":material/warning:",
+        )
     if df.empty:
         st.info("Aguardando pacotes… Gere tráfego (navegue, faça um ping) ou confira a interface e o filtro BPF.")
         return
@@ -112,15 +115,16 @@ def live_panel(sess, iface_label: str) -> None:
     col1, col2 = st.columns([3, 2])
     with col1:
         win = df[df["time"] >= now - LIVE_WINDOW_S]
-        if not win.empty:
-            tl = stats.timeline(win, 1.0)
-            st.plotly_chart(px.bar(tl, x="t", y="pacotes", color="protocol",
-                                   title=f"Pacotes por segundo (últimos {LIVE_WINDOW_S} s)",
-                                   labels={"t": "tempo desde o início (s)", "protocol": "protocolo"}))
+        tl = stats.timeline(win, 1.0) if not win.empty else pd.DataFrame(columns=["t", "pacotes", "protocol"])
+        fig = px.bar(tl, x="t", y="pacotes", color="protocol",
+                     title=f"Pacotes por segundo (últimos {LIVE_WINDOW_S} s)",
+                     labels={"t": "tempo desde o início (s)", "protocol": "protocolo"})
+        live_chart.render(fig, key=f"live_timeline_{id(sess)}")
     with col2:
         dist = stats.protocol_distribution(df)
-        st.plotly_chart(px.bar(dist.sort_values("pacotes"), x="pacotes", y="protocolo", orientation="h",
-                               title="Protocolos (captura inteira)"))
+        fig = px.bar(dist.sort_values("pacotes"), x="pacotes", y="protocolo", orientation="h",
+                     title="Protocolos (captura inteira)")
+        live_chart.render(fig, key=f"live_protocols_{id(sess)}")
 
     an = anomalies.detect_all(df.tail(LIVE_ANALYSIS_MAX))
     if an.empty:
