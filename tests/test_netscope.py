@@ -203,3 +203,66 @@ def test_tls_servers_with_port_reuse(cap):
     hs = protocols.tls_handshakes(cap.df)
     ch = hs[hs["tls_handshake"] == "ClientHello"]["tls_sni"].value_counts()
     assert srv["conexoes"].to_dict() == ch.to_dict() == {"www.google.com": 6, "ufpb.br": 6}
+
+
+def test_icmpv6_recognized(tmp_path):
+    # NDP e ping6 são subclasses de _ICMPv6 no Scapy: haslayer(_ICMPv6) não os encontra
+    from scapy.all import IPv6, IPv6ExtHdrHopByHop
+    from scapy.layers.inet6 import ICMPv6EchoRequest, ICMPv6ND_NS, ICMPv6MLReport2
+    pkts = [Ether() / IPv6(src="fe80::1", dst="fe80::2") / ICMPv6EchoRequest(),
+            Ether() / IPv6(src="fe80::1", dst="ff02::1:ff00:2") / ICMPv6ND_NS(tgt="fe80::2"),
+            Ether() / IPv6(src="fe80::1", dst="ff02::16") / IPv6ExtHdrHopByHop() / ICMPv6MLReport2()]
+    df = _load(tmp_path, pkts).df
+    assert list(df["protocol"]) == ["ICMPv6"] * 3
+    assert list(df["transport"]) == ["ICMPv6"] * 3
+    assert list(df["icmp_type"]) == [128, 135, 143]
+
+
+def test_icmp_error_quoting_dns_is_icmp(tmp_path):
+    # "Porta inalcançável" em resposta a uma consulta DNS: o ICMP cita o IP/UDP/DNS originais.
+    # O pacote é ICMP do roteador, não uma consulta DNS feita por ele.
+    from scapy.all import ICMP, IPv6
+    from scapy.layers.inet6 import ICMPv6DestUnreach
+    q = IP(src="10.0.0.5", dst="10.0.0.1") / UDP(sport=40000, dport=53) / DNS(qd=DNSQR(qname="example.com"))
+    pkts = [Ether() / q,
+            Ether() / IP(src="10.0.0.1", dst="10.0.0.5") / ICMP(type=3, code=3) / q,
+            Ether() / IP(src="10.0.0.1", dst="10.0.0.5") / ICMP(type=11) / IP(src="10.0.0.5", dst="8.8.8.8")
+            / TCP(sport=40001, dport=80, flags="S"),
+            Ether() / IPv6(src="fe80::1", dst="fe80::5") / ICMPv6DestUnreach(code=4) / IPv6(src="fe80::5", dst="fe80::1")
+            / UDP(sport=40002, dport=53) / DNS(qd=DNSQR(qname="example.org"))]
+    df = _load(tmp_path, pkts).df
+    assert list(df["protocol"]) == ["DNS", "ICMP", "ICMP", "ICMPv6"]
+    assert list(df["transport"]) == ["UDP", "ICMP", "ICMP", "ICMPv6"]
+    assert df["src_port"].isna().tolist() == [False, True, True, True]
+    assert "UDP 10.0.0.5:40000 → 10.0.0.1:53" in df.iloc[1]["info"]
+    assert "TCP 10.0.0.5:40001 → 8.8.8.8:80" in df.iloc[2]["info"]
+    tx = protocols.dns_transactions(df)
+    assert list(tx["cliente"]) == ["10.0.0.5"] and list(tx["status"]) == ["SEM RESPOSTA"]
+
+
+def test_dns_without_question_section(tmp_path):
+    # Mensagens DNS sem pergunta (qdcount = 0) não criam a coluna dns_qname
+    pkts = [Ether() / IP(src="10.0.0.5", dst="8.8.8.8") / UDP(sport=40000 + i, dport=53) / DNS(qd=[], qdcount=0)
+            for i in range(60)]
+    df = _load(tmp_path, pkts).df
+    assert "dns_qname" not in df
+    an = anomalies.detect_all(df)
+    assert list(an["tipo"]) == ["Volume elevado de consultas DNS"]
+    assert len(protocols.dns_transactions(df)) == 60
+
+
+@pytest.mark.parametrize("source", ["file", "memory"])
+def test_malformed_packet_does_not_abort(tmp_path, monkeypatch, source):
+    from netscope import parser
+    pkts = [Ether() / IP(src="10.0.0.1", dst="10.0.0.2") / UDP(sport=1000 + i, dport=2000) for i in range(3)]
+    for i, p in enumerate(pkts):
+        p.time = 1000 + i
+    original = parser.extract
+    monkeypatch.setattr(parser, "extract", lambda pkt, n: original(pkt, n) if n != 2 else 1 / 0)
+    if source == "file":
+        wrpcap(str(tmp_path / "m.pcap"), pkts)
+        cap = parser.load_pcap(str(tmp_path / "m.pcap"))
+    else:
+        cap = parser.load_packets(pkts)
+    assert list(cap.df["protocol"]) == ["UDP", "Malformado", "UDP"]
+    assert len(cap.raw) == 3
